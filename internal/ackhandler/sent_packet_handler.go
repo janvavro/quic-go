@@ -18,9 +18,9 @@ import (
 const (
 	// Maximum reordering in time space before time based loss detection considers a packet lost.
 	// Specified as an RTT multiplier.
-	timeThreshold = 9.0 / 8
+	defaultTimeThreshold = 9.0 / 8
 	// Maximum reordering in packets before packet threshold loss detection considers a packet lost.
-	packetThreshold = 3
+	defaultPacketThreshold = 3
 	// Before validating the client's address, the server won't send more than 3x bytes than it received.
 	amplificationFactor = 3
 	// We use Retry packets to derive an RTT estimate. Make sure we don't set the RTT to a super low value yet.
@@ -89,6 +89,9 @@ type sentPacketHandler struct {
 
 	bytesInFlight protocol.ByteCount
 
+	timeThreshold   float64
+	packetThreshold protocol.PacketNumber
+
 	congestion congestion.SendAlgorithmWithDebugInfos
 	rttStats   *utils.RTTStats
 	connStats  *utils.ConnectionStats
@@ -145,6 +148,8 @@ func NewSentPacketHandler(
 		handshakePackets:               newPacketNumberSpace(0, false),
 		appDataPackets:                 newPacketNumberSpace(0, true),
 		lostPackets:                    *newLostPacketTracker(64),
+		timeThreshold:                  defaultTimeThreshold,
+		packetThreshold:                defaultPacketThreshold,
 		rttStats:                       rttStats,
 		connStats:                      connStats,
 		congestion:                     congestion,
@@ -506,6 +511,7 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 			maxPacketReordering = max(maxPacketReordering, packetReordering)
 			maxTimeReordering = max(maxTimeReordering, timeReordering)
 
+			fmt.Println("detected spurious loss", pn, packetReordering, float64(timeReordering)/float64(h.rttStats.SmoothedRTT()))
 			if h.qlogger != nil {
 				h.qlogger.RecordEvent(qlog.SpuriousLoss{
 					EncryptionLevel:  protocol.Encryption1RTT,
@@ -519,6 +525,12 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 	}
 	for _, pn := range spuriousLosses {
 		h.lostPackets.Delete(pn)
+	}
+	timeReorderingFraction := float64(maxTimeReordering) / float64(h.rttStats.SmoothedRTT())
+	if maxPacketReordering > h.packetThreshold || timeReorderingFraction > h.timeThreshold {
+		h.packetThreshold = max(h.packetThreshold, maxPacketReordering)
+		h.timeThreshold = max(h.timeThreshold, timeReorderingFraction)
+		fmt.Printf("updated loss threshold (largest acked: %d), packet threshold: %d, time threshold: %f\n", ack.LargestAcked(), h.packetThreshold, h.timeThreshold)
 	}
 }
 
@@ -789,7 +801,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	pnSpace.lossTime = 0
 
 	maxRTT := float64(max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT()))
-	lossDelay := time.Duration(timeThreshold * maxRTT)
+	lossDelay := time.Duration(h.timeThreshold * maxRTT)
 
 	// Minimum time of granularity before packets are deemed lost.
 	lossDelay = max(lossDelay, protocol.TimerGranularity)
@@ -820,7 +832,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 					})
 				}
 			}
-		} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= packetThreshold {
+		} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= h.packetThreshold {
 			packetLost = true
 			if !p.isPathProbePacket && p.IsAckEliciting() {
 				if h.logger.Debug() {
